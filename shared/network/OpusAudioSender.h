@@ -15,15 +15,23 @@
 
 #include "shared/network/AudioProtocol.h"
 
-class OpusUdpSender {
+class OpusAudioSender {
 public:
-    OpusUdpSender() = default;
-    ~OpusUdpSender();
+    enum class Transport {
+        Udp,
+        Tcp
+    };
 
-    OpusUdpSender(const OpusUdpSender &) = delete;
-    OpusUdpSender &operator=(const OpusUdpSender &) = delete;
+    OpusAudioSender() = default;
+    ~OpusAudioSender();
 
-    [[nodiscard]] QString start(const QString &host, std::uint16_t port);
+    OpusAudioSender(const OpusAudioSender &) = delete;
+    OpusAudioSender &operator=(const OpusAudioSender &) = delete;
+
+    [[nodiscard]] QString start(
+        const QString &host,
+        std::uint16_t port,
+        Transport transport = Transport::Udp);
     void stop();
     void pushSamples(std::span<const float> interleavedSamples);
     void setVolume(float volume);
@@ -33,6 +41,7 @@ private:
     static constexpr std::size_t queueLimit = 12;
 
     int m_socket = -1;
+    Transport m_transport = Transport::Udp;
     OpusEncoder *m_encoder = nullptr;
     std::vector<std::uint8_t> m_address;
     std::uint32_t m_sessionId = 0;

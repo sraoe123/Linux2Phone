@@ -10,7 +10,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 public final class MainActivity extends Activity {
-    private UdpAudioReceiver receiver;
+    private AudioReceiver receiver;
     private TextView statusView;
     private Button toggleButton;
 
@@ -18,7 +18,7 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildInterface();
-        receiver = new UdpAudioReceiver(this::showStatus);
+        receiver = new AudioReceiver(this::showStatus);
     }
 
     @Override
@@ -70,7 +70,7 @@ public final class MainActivity extends Activity {
         layout.addView(toggleButton, buttonParams);
 
         TextView hint = new TextView(this);
-        hint.setText("Conecte os dois dispositivos à mesma rede Wi-Fi e informe o IP deste telefone no Linux2Phone.");
+        hint.setText("Recebe por Wi-Fi ou USB via ADB. Para USB, ligue o cabo e autorize a depuração USB neste computador.");
         hint.setTextColor(Color.rgb(155, 165, 180));
         hint.setTextSize(14);
         hint.setGravity(Gravity.CENTER);

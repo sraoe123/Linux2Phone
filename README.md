@@ -14,7 +14,7 @@ Este repositorio contem a base do aplicativo desktop Linux:
 - envio UDP do protocolo Linux2Phone para um endereço configurável (porta 50005);
 - camadas separadas para captura, rede e interface.
 
-O receptor Android agora escuta UDP na porta `50005`, descodifica Opus com o codec do Android e reproduz o áudio. Descoberta automática, controles TCP e transmissão USB ainda não foram implementados.
+O receptor Android escuta UDP na porta `50005` para Wi-Fi e TCP na mesma porta para USB via ADB. Ambos os transportes usam o mesmo protocolo de pacotes Opus; no TCP, o cabeçalho de tamanho delimita cada pacote.
 
 Para testar a transmissão, use um receptor compatível com o protocolo Linux2Phone no endereço IP do telefone, porta UDP `50005`. A transmissão UDP não confirma que o receptor está conectado.
 
@@ -44,6 +44,19 @@ cd android
 ./gradlew assembleDebug
 ```
 
-O APK é gerado em `android/app/build/outputs/apk/debug/app-debug.apk`. Instale-o no telefone, inicie a recepção e informe no Linux o endereço IP do telefone. Ambos devem estar na mesma rede Wi-Fi.
+O APK é gerado em `android/app/build/outputs/apk/debug/app-debug.apk`.
+
+### Wi-Fi
+
+Inicie a recepção no telefone, informe o IP do Android no Linux e inicie a transmissão. Os dois dispositivos devem estar na mesma rede.
+
+### USB via ADB
+
+1. Instale Android SDK Platform-Tools e confirme que `adb` está no `PATH` ou que `ANDROID_HOME`/`ANDROID_SDK_ROOT` aponta para o SDK.
+2. Ative a depuração USB no telefone, ligue-o ao computador e autorize a depuração.
+3. Inicie a recepção no app Android.
+4. Selecione **USB** no Linux e inicie a transmissão. O app cria e remove automaticamente o encaminhamento ADB TCP `50006` (computador) para `50005` (telefone).
+
+Se houver vários dispositivos ADB ligados, deixe apenas o telefone pretendido ligado durante a transmissão.
 
 Se espelhar o telefone com `scrcpy` durante a transmissão, use `scrcpy --no-audio` para evitar que o áudio do Android seja desviado de volta para o computador.

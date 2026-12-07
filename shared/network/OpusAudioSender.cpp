@@ -1,14 +1,17 @@
-#include "OpusUdpSender.h"
+#include "OpusAudioSender.h"
 
 #include <opus/opus.h>
 
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <chrono>
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <random>
 #include <string>
@@ -28,14 +31,34 @@ std::uint64_t monotonicTimestampUs()
         std::chrono::duration_cast<std::chrono::microseconds>(now).count());
 }
 
+bool sendAll(int socketFd, const std::uint8_t *data, std::size_t size)
+{
+    std::size_t sentTotal = 0;
+    while (sentTotal < size) {
+        const ssize_t sent = ::send(
+            socketFd, data + sentTotal, size - sentTotal, MSG_NOSIGNAL);
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        if (sent <= 0) {
+            return false;
+        }
+        sentTotal += static_cast<std::size_t>(sent);
+    }
+    return true;
+}
+
 } // namespace
 
-OpusUdpSender::~OpusUdpSender()
+OpusAudioSender::~OpusAudioSender()
 {
     stop();
 }
 
-QString OpusUdpSender::start(const QString &host, std::uint16_t port)
+QString OpusAudioSender::start(
+    const QString &host,
+    std::uint16_t port,
+    Transport transport)
 {
     if (m_running.load()) {
         return {};
@@ -52,8 +75,8 @@ QString OpusUdpSender::start(const QString &host, std::uint16_t port)
     const std::string service = std::to_string(port);
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
-    hints.ai_protocol = IPPROTO_UDP;
+    hints.ai_socktype = transport == Transport::Udp ? SOCK_DGRAM : SOCK_STREAM;
+    hints.ai_protocol = transport == Transport::Udp ? IPPROTO_UDP : IPPROTO_TCP;
 
     addrinfo *addresses = nullptr;
     const int lookupResult =
@@ -64,14 +87,25 @@ QString OpusUdpSender::start(const QString &host, std::uint16_t port)
     }
 
     int socketFd = -1;
+    int lastSocketError = 0;
     std::vector<std::uint8_t> address;
     for (addrinfo *candidate = addresses; candidate; candidate = candidate->ai_next) {
-        socketFd = ::socket(candidate->ai_family, candidate->ai_socktype,
-                            candidate->ai_protocol);
-        if (socketFd < 0) {
+        const int candidateSocket = ::socket(
+            candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
+        if (candidateSocket < 0) {
+            lastSocketError = errno;
             continue;
         }
 
+        if (transport == Transport::Tcp
+            && ::connect(candidateSocket, candidate->ai_addr,
+                         candidate->ai_addrlen) < 0) {
+            lastSocketError = errno;
+            ::close(candidateSocket);
+            continue;
+        }
+
+        socketFd = candidateSocket;
         address.resize(candidate->ai_addrlen);
         std::memcpy(address.data(), candidate->ai_addr, candidate->ai_addrlen);
         break;
@@ -79,7 +113,31 @@ QString OpusUdpSender::start(const QString &host, std::uint16_t port)
     freeaddrinfo(addresses);
 
     if (socketFd < 0) {
-        return QStringLiteral("Não foi possível criar o socket UDP.");
+        const QString transportName =
+            transport == Transport::Udp ? QStringLiteral("UDP") : QStringLiteral("TCP");
+        return QStringLiteral("Não foi possível criar/conectar o socket %1: %2")
+            .arg(transportName, QString::fromLocal8Bit(std::strerror(lastSocketError)));
+    }
+
+    if (transport == Transport::Tcp) {
+        const int noDelay = 1;
+        if (::setsockopt(socketFd, IPPROTO_TCP, TCP_NODELAY,
+                         &noDelay, sizeof(noDelay)) < 0) {
+            const QString error = QStringLiteral(
+                "Não foi possível reduzir a latência do socket TCP: %1")
+                .arg(QString::fromLocal8Bit(std::strerror(errno)));
+            ::close(socketFd);
+            return error;
+        }
+        const timeval sendTimeout{1, 0};
+        if (::setsockopt(socketFd, SOL_SOCKET, SO_SNDTIMEO,
+                         &sendTimeout, sizeof(sendTimeout)) < 0) {
+            const QString error = QStringLiteral(
+                "Não foi possível configurar o socket TCP: %1")
+                .arg(QString::fromLocal8Bit(std::strerror(errno)));
+            ::close(socketFd);
+            return error;
+        }
     }
 
     int opusError = OPUS_OK;
@@ -107,6 +165,7 @@ QString OpusUdpSender::start(const QString &host, std::uint16_t port)
     }
 
     m_socket = socketFd;
+    m_transport = transport;
     m_encoder = encoder;
     m_address = std::move(address);
     std::random_device random;
@@ -119,9 +178,12 @@ QString OpusUdpSender::start(const QString &host, std::uint16_t port)
     return {};
 }
 
-void OpusUdpSender::stop()
+void OpusAudioSender::stop()
 {
     m_running = false;
+    if (m_socket >= 0 && m_transport == Transport::Tcp) {
+        ::shutdown(m_socket, SHUT_RDWR);
+    }
     m_condition.notify_all();
     if (m_worker.joinable()) {
         m_worker.join();
@@ -140,7 +202,7 @@ void OpusUdpSender::stop()
     m_queue.clear();
 }
 
-void OpusUdpSender::pushSamples(std::span<const float> interleavedSamples)
+void OpusAudioSender::pushSamples(std::span<const float> interleavedSamples)
 {
     if (!m_running.load() || interleavedSamples.empty()) {
         return;
@@ -168,17 +230,17 @@ void OpusUdpSender::pushSamples(std::span<const float> interleavedSamples)
     m_condition.notify_one();
 }
 
-void OpusUdpSender::setVolume(float volume)
+void OpusAudioSender::setVolume(float volume)
 {
     m_volume = std::clamp(volume, 0.0F, 1.0F);
 }
 
-bool OpusUdpSender::running() const
+bool OpusAudioSender::running() const
 {
     return m_running.load();
 }
 
-void OpusUdpSender::processQueue()
+void OpusAudioSender::processQueue()
 {
     constexpr std::size_t samplesPerFrame =
         linux2phone::AudioConfig::frameSize * linux2phone::AudioConfig::channels;
@@ -228,16 +290,23 @@ void OpusUdpSender::processQueue()
                     encoded.data(), static_cast<std::size_t>(encodedSize)),
                 opusCodecId);
 
-            const auto *destination =
-                reinterpret_cast<const sockaddr *>(m_address.data());
-            const auto sent = sendto(
-                m_socket,
-                packet.data(),
-                packet.size(),
-                0,
-                destination,
-                static_cast<socklen_t>(m_address.size()));
-            if (sent < 0 || static_cast<std::size_t>(sent) != packet.size()) {
+            bool sent = false;
+            if (m_transport == Transport::Udp) {
+                const auto *destination =
+                    reinterpret_cast<const sockaddr *>(m_address.data());
+                const auto sentSize = sendto(
+                    m_socket,
+                    packet.data(),
+                    packet.size(),
+                    0,
+                    destination,
+                    static_cast<socklen_t>(m_address.size()));
+                sent = sentSize >= 0
+                    && static_cast<std::size_t>(sentSize) == packet.size();
+            } else {
+                sent = sendAll(m_socket, packet.data(), packet.size());
+            }
+            if (!sent) {
                 m_running = false;
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_queue.clear();

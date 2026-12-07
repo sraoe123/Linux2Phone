@@ -25,8 +25,8 @@ add_executable(linux2phone
     shared/common/ConnectionState.h
     shared/network/AudioProtocol.cpp
     shared/network/AudioProtocol.h
-    shared/network/OpusUdpSender.cpp
-    shared/network/OpusUdpSender.h
+    shared/network/OpusAudioSender.cpp
+    shared/network/OpusAudioSender.h
     linux/capture/PipeWireCapture.cpp
     linux/capture/PipeWireCapture.h
     ui/linux/qml.qrc
@@ -55,7 +55,7 @@ if(BUILD_TESTING)
     add_executable(linux2phone_network_test
         tests/NetworkTest.cpp
         shared/network/AudioProtocol.cpp
-        shared/network/OpusUdpSender.cpp
+        shared/network/OpusAudioSender.cpp
     )
     target_include_directories(linux2phone_network_test PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}

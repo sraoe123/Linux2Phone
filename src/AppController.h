@@ -2,10 +2,11 @@
 
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 
 #include "linux/capture/PipeWireCapture.h"
-#include "shared/network/OpusUdpSender.h"
+#include "shared/network/OpusAudioSender.h"
 
 class AppController : public QObject
 {
@@ -45,7 +46,7 @@ signals:
 
 private:
     PipeWireCapture m_capture;
-    OpusUdpSender m_sender;
+    OpusAudioSender m_sender;
     QString m_connectionMode = QStringLiteral("Wi-Fi");
     QString m_targetAddress;
     QString m_connectionState = QStringLiteral("Desconectado");
@@ -53,5 +54,12 @@ private:
         QStringLiteral("Pronto para configurar a transmissão.");
     int m_volume = 80;
     bool m_transmitting = false;
+    bool m_adbForwarded = false;
+    QString m_adbExecutable;
     QTimer m_senderMonitor;
+
+    [[nodiscard]] QString findAdbExecutable() const;
+    [[nodiscard]] QString runAdbCommand(const QStringList &arguments) const;
+    [[nodiscard]] QString createAdbForward();
+    [[nodiscard]] QString removeAdbForward();
 };

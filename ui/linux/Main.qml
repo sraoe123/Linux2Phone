@@ -112,7 +112,7 @@ ApplicationWindow {
 
         Rectangle {
             Layout.fillWidth: true
-            implicitHeight: appController.connectionMode === "Wi-Fi" ? 172 : 92
+            implicitHeight: appController.connectionMode === "Wi-Fi" ? 172 : 136
             radius: 18
             color: "#171C26"
             border.width: 1
@@ -150,6 +150,14 @@ ApplicationWindow {
                         color: "#9BA5B4"
                         font.pixelSize: 12
                     }
+                }
+                Label {
+                    visible: appController.connectionMode === "USB"
+                    Layout.fillWidth: true
+                    text: "Ligue o Android por USB, ative a depuração USB e autorize este computador. Inicie a recepção no telefone."
+                    wrapMode: Text.Wrap
+                    color: "#BCC5D1"
+                    font.pixelSize: 12
                 }
                 RowLayout {
                     Layout.fillWidth: true

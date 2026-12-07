@@ -7,18 +7,23 @@ import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.util.Log;
 
+import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.SocketException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
-final class UdpAudioReceiver {
-    private static final String TAG = "UdpAudioReceiver";
+final class AudioReceiver {
+    private static final String TAG = "AudioReceiver";
     private static final int PORT = 50005;
     private static final int MAGIC = 0x4C325048;
     private static final int HEADER_SIZE = 28;
@@ -30,10 +35,13 @@ final class UdpAudioReceiver {
 
     private final Consumer<String> statusCallback;
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private volatile DatagramSocket socket;
-    private Thread worker;
+    private volatile DatagramSocket udpSocket;
+    private volatile ServerSocket tcpServer;
+    private volatile Socket tcpClient;
+    private Thread udpWorker;
+    private Thread tcpWorker;
 
-    UdpAudioReceiver(Consumer<String> statusCallback) {
+    AudioReceiver(Consumer<String> statusCallback) {
         this.statusCallback = statusCallback;
     }
 
@@ -46,42 +54,49 @@ final class UdpAudioReceiver {
             return;
         }
 
-        worker = new Thread(this::receiveLoop, "Linux2Phone-UDP");
-        worker.start();
+        udpWorker = new Thread(this::udpReceiveLoop, "Linux2Phone-UDP");
+        tcpWorker = new Thread(this::tcpAcceptLoop, "Linux2Phone-ADB-TCP");
+        udpWorker.start();
+        tcpWorker.start();
     }
 
     void stop() {
         running.set(false);
-        DatagramSocket currentSocket = socket;
-        if (currentSocket != null) {
-            currentSocket.close();
+        DatagramSocket currentUdpSocket = udpSocket;
+        if (currentUdpSocket != null) {
+            currentUdpSocket.close();
         }
-
-        Thread currentWorker = worker;
-        if (currentWorker != null && currentWorker != Thread.currentThread()) {
+        ServerSocket currentTcpServer = tcpServer;
+        if (currentTcpServer != null) {
             try {
-                currentWorker.join(1000);
-            } catch (InterruptedException exception) {
-                Thread.currentThread().interrupt();
+                currentTcpServer.close();
+            } catch (IOException exception) {
+                Log.w(TAG, "Failed to close USB audio server", exception);
             }
         }
-        worker = null;
+        Socket currentTcpClient = tcpClient;
+        if (currentTcpClient != null) {
+            try {
+                currentTcpClient.close();
+            } catch (IOException exception) {
+                Log.w(TAG, "Failed to close USB audio connection", exception);
+            }
+        }
+
+        joinWorker(udpWorker);
+        joinWorker(tcpWorker);
+        udpWorker = null;
+        tcpWorker = null;
     }
 
-    private void receiveLoop() {
-        MediaCodec decoder = null;
-        AudioTrack audioTrack = null;
-        int activeSession = 0;
-        int lastSequence = 0;
-        boolean hasSession = false;
-        long presentationTimeUs = 0;
-
+    private void udpReceiveLoop() {
+        PlaybackSession playback = new PlaybackSession("Wi-Fi");
         try (DatagramSocket receiver = new DatagramSocket(null)) {
-            socket = receiver;
+            udpSocket = receiver;
             receiver.setReuseAddress(true);
             receiver.bind(new InetSocketAddress(PORT));
             receiver.setSoTimeout(500);
-            statusCallback.accept("A escutar na porta UDP 50005.");
+            statusCallback.accept("A escutar Wi-Fi e USB via ADB na porta 50005.");
 
             byte[] packetBytes = new byte[HEADER_SIZE + MAX_OPUS_PAYLOAD];
             while (running.get()) {
@@ -98,26 +113,7 @@ final class UdpAudioReceiver {
                 if (packet == null) {
                     continue;
                 }
-
-                if (!hasSession || packet.sessionId != activeSession) {
-                    releasePlayback(decoder, audioTrack);
-                    decoder = createDecoder();
-                    audioTrack = createAudioTrack();
-                    activeSession = packet.sessionId;
-                    lastSequence = packet.sequenceNumber;
-                    hasSession = true;
-                    presentationTimeUs = 0;
-                    statusCallback.accept("Recebendo áudio Opus.");
-                } else {
-                    int sequenceDelta = packet.sequenceNumber - lastSequence;
-                    if (sequenceDelta <= 0) {
-                        continue;
-                    }
-                    lastSequence = packet.sequenceNumber;
-                }
-
-                decodePacket(decoder, audioTrack, packet, presentationTimeUs);
-                presentationTimeUs += FRAME_DURATION_US;
+                playback.decode(packet);
             }
         } catch (SocketException exception) {
             if (running.get()) {
@@ -131,10 +127,112 @@ final class UdpAudioReceiver {
                         + exception);
             }
         } finally {
-            running.set(false);
-            socket = null;
-            releasePlayback(decoder, audioTrack);
+            udpSocket = null;
+            playback.close();
         }
+    }
+
+    private void tcpAcceptLoop() {
+        try (ServerSocket server = new ServerSocket()) {
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress(PORT), 1);
+            tcpServer = server;
+            statusCallback.accept("A escutar Wi-Fi e USB via ADB na porta 50005.");
+
+            while (running.get()) {
+                Socket client;
+                try {
+                    client = server.accept();
+                } catch (IOException exception) {
+                    if (running.get()) {
+                        Log.e(TAG, "Failed to accept USB audio connection", exception);
+                        statusCallback.accept(
+                                "Erro ao aceitar ligação USB via ADB: "
+                                        + exception.getMessage());
+                    }
+                    break;
+                }
+
+                if (!running.get()) {
+                    client.close();
+                    break;
+                }
+
+                client.setTcpNoDelay(true);
+                tcpClient = client;
+                statusCallback.accept("Ligação USB via ADB estabelecida.");
+                receiveTcpClient(client);
+                tcpClient = null;
+            }
+        } catch (IOException | IllegalStateException exception) {
+            if (running.get()) {
+                Log.e(TAG, "Failed to open USB audio server", exception);
+                statusCallback.accept("Erro no servidor USB/ADB: "
+                        + exception.getMessage());
+            }
+        } finally {
+            tcpServer = null;
+            Socket currentClient = tcpClient;
+            tcpClient = null;
+            if (currentClient != null) {
+                try {
+                    currentClient.close();
+                } catch (IOException exception) {
+                    Log.w(TAG, "Failed to close USB audio connection", exception);
+                }
+            }
+        }
+    }
+
+    private void receiveTcpClient(Socket client) {
+        PlaybackSession playback = new PlaybackSession("USB via ADB");
+        try (DataInputStream input = new DataInputStream(client.getInputStream())) {
+            while (running.get()) {
+                playback.decode(readTcpPacket(input));
+            }
+        } catch (EOFException exception) {
+            if (running.get()) {
+                statusCallback.accept(
+                        "Ligação USB terminada; à espera de reconexão ADB.");
+            }
+        } catch (IOException | IllegalStateException exception) {
+            if (running.get()) {
+                Log.e(TAG, "Failed to receive USB audio", exception);
+                statusCallback.accept("Erro ao receber áudio USB: "
+                        + exception.getMessage());
+            }
+        } finally {
+            playback.close();
+            try {
+                client.close();
+            } catch (IOException exception) {
+                Log.w(TAG, "Failed to close USB audio connection", exception);
+            }
+        }
+    }
+
+    private Packet readTcpPacket(DataInputStream input) throws IOException {
+        byte[] headerBytes = new byte[HEADER_SIZE];
+        input.readFully(headerBytes);
+        ByteBuffer header = ByteBuffer.wrap(headerBytes)
+                .order(ByteOrder.LITTLE_ENDIAN);
+        int magic = header.getInt();
+        int sessionId = header.getInt();
+        int sequence = header.getInt();
+        header.getLong();
+        int payloadSize = header.getInt();
+        int codec = header.getInt();
+        if (magic != MAGIC
+                || codec != 1
+                || payloadSize <= 0
+                || payloadSize > MAX_OPUS_PAYLOAD) {
+            throw new IOException("Cabeçalho de áudio USB inválido.");
+        }
+
+        byte[] packetBytes = Arrays.copyOf(
+                headerBytes, HEADER_SIZE + payloadSize);
+        input.readFully(packetBytes, HEADER_SIZE, payloadSize);
+        return new Packet(packetBytes, sessionId, sequence, payloadSize);
     }
 
     private Packet parsePacket(byte[] bytes, int length) {
@@ -263,12 +361,65 @@ final class UdpAudioReceiver {
         }
     }
 
+    private void joinWorker(Thread worker) {
+        if (worker == null || worker == Thread.currentThread()) {
+            return;
+        }
+        try {
+            worker.join(1000);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     private void releasePlayback(MediaCodec decoder, AudioTrack audioTrack) {
         if (decoder != null) {
             decoder.release();
         }
         if (audioTrack != null) {
             audioTrack.release();
+        }
+    }
+
+    private final class PlaybackSession {
+        private final String transportName;
+        private MediaCodec decoder;
+        private AudioTrack audioTrack;
+        private int activeSession;
+        private int lastSequence;
+        private boolean hasSession;
+        private long presentationTimeUs;
+
+        PlaybackSession(String transportName) {
+            this.transportName = transportName;
+        }
+
+        void decode(Packet packet) throws IOException {
+            if (!hasSession || packet.sessionId != activeSession) {
+                releasePlayback(decoder, audioTrack);
+                decoder = createDecoder();
+                audioTrack = createAudioTrack();
+                activeSession = packet.sessionId;
+                lastSequence = packet.sequenceNumber;
+                hasSession = true;
+                presentationTimeUs = 0;
+                statusCallback.accept("Recebendo áudio (" + transportName + ").");
+            } else {
+                int sequenceDelta = packet.sequenceNumber - lastSequence;
+                if (sequenceDelta <= 0) {
+                    return;
+                }
+                lastSequence = packet.sequenceNumber;
+            }
+
+            decodePacket(decoder, audioTrack, packet, presentationTimeUs);
+            presentationTimeUs += FRAME_DURATION_US;
+        }
+
+        void close() {
+            releasePlayback(decoder, audioTrack);
+            decoder = null;
+            audioTrack = null;
         }
     }
 
